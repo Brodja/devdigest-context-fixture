@@ -1,0 +1,42 @@
+name: DevDigest Review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: devdigest-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+      - name: Run the DevDigest reviewer
+        if: hashFiles('.devdigest/runner/index.js') != ''
+        run: node .devdigest/runner/index.js
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEVDIGEST_POST_AS: github_review
+      - name: Skip the review
+        if: hashFiles('.devdigest/runner/index.js') == ''
+        run: |
+          echo "::notice::DevDigest is not installed on the base branch yet. Review skipped."
+          echo '[]' > devdigest-result.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: devdigest-result-${{ github.run_attempt }}
+          path: devdigest-result.json
+          if-no-files-found: ignore
