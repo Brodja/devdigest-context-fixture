@@ -19995,6 +19995,8 @@ const ReviewRunResponse = zod.z.object({
     pr_id: zod.z.string(),
     runs: zod.z.array(ReviewRunTarget),
     reviews: zod.z.array(ReviewRecord),
+    /** Only for a launch with `agentIds`. */
+    multi_agent_run_id: zod.z.string().optional(),
 });
 /** Intent persisted for a PR (the Intent plus the pr_id it scopes). */
 const PrIntentRecord = Intent.extend({
@@ -20463,9 +20465,16 @@ const IndexStatus = zod.z.object({
     chunks_indexed: zod.z.number().int().nullish(),
 });
 // ---- Run request (review trigger; owned by A2, contract lives here) ----
-const RunRequest = zod.z.object({
+const RunRequest = zod.z
+    .object({
     agentId: zod.z.string().optional(),
     all: zod.z.boolean().optional(),
+    /** The chosen agents, in column order; not together with `agentId` or `all`. */
+    agentIds: zod.z.array(zod.z.string().uuid()).min(1).optional(),
+})
+    .refine((r) => r.agentIds === undefined || (r.agentId === undefined && r.all === undefined), {
+    message: 'agentIds cannot be combined with agentId or all',
+    path: ['agentIds'],
 });
 // ---- Structured API error envelope (returned by the API; UX taxonomy is FE) ----
 const ApiErrorBody = zod.z.object({
@@ -20599,8 +20608,8 @@ const CiResultItem = zod.z.object({
     critical: zod.z.number().int().min(0).nullable(),
     warning: zod.z.number().int().min(0).nullable(),
     suggestion: zod.z.number().int().min(0).nullable(),
-    cost_usd: zod.z.number().nullable(),
-    duration_ms: zod.z.number().int().nullable(),
+    cost_usd: zod.z.number().min(0).nullable(),
+    duration_ms: zod.z.number().int().min(0).nullable(),
     pr_number: zod.z.number().int(),
     commit_sha: zod.z.string().regex(/^[0-9a-f]{40}$/),
     runner_version: zod.z.string(),
@@ -20665,6 +20674,44 @@ const CiExport = zod.z.object({
     /** Null only for `unchanged` without an open PR. */
     pr_url: zod.z.string().nullable(),
     installation: CiInstallation,
+});
+/** Why a row is `failed`; set only for `failed`. */
+const CiRunReason = zod.z.enum(['agent_failed', 'no_result', 'invalid_result', 'cancelled']);
+/** One row per workflow run and agent (or one for a whole workflow run). */
+const CiRun = zod.z.object({
+    id: zod.z.string().uuid(),
+    /** `owner/name` */
+    repo: zod.z.string(),
+    /** Null when GitHub names no PR. */
+    pr_number: zod.z.number().int().nullable(),
+    /** Null without an installation, or for a row of a whole workflow run. */
+    agent_id: zod.z.string().uuid().nullable(),
+    /** Name from the result file; null for a row of a whole workflow run. */
+    agent: zod.z.string().nullable(),
+    status: CiRunStatus,
+    reason: CiRunReason.nullable(),
+    /** Null unless `succeeded`. */
+    verdict: Verdict.nullable(),
+    findings_count: zod.z.number().int().min(0).nullable(),
+    cost_usd: zod.z.number().nullable(),
+    duration_ms: zod.z.number().int().nullable(),
+    /** Start of the workflow run. */
+    ran_at: zod.z.string(),
+    github_url: zod.z.string(),
+    commit_sha: zod.z.string(),
+    model: zod.z.string().nullable(),
+    agent_version: zod.z.number().int().nullable(),
+    runner_version: zod.z.string().nullable(),
+});
+/** Response of `POST /ci-runs/refresh` and `GET /ci-runs`. */
+const CiRunList = zod.z.object({
+    runs: zod.z.array(CiRun).max(100),
+    /** Repositories the refresh could not read; `code` is one of the `github_*` codes. */
+    errors: zod.z.array(zod.z.object({ repo: zod.z.string(), code: zod.z.string(), message: zod.z.string() })),
+});
+/** Query of `GET /ci-runs`. */
+const CiRunsQuery = zod.z.object({
+    agent_id: zod.z.string().uuid().optional(),
 });
 // ===========================================================================
 // Conformance (PRD ↔ PR) — API record (the analysis shape is `Conformance`)
@@ -20921,15 +20968,17 @@ const EvalTrendPoint = zod.z.object({
 ;// CONCATENATED MODULE: ../server/src/vendor/shared/contracts/observability.ts
 
 
+
 /**
  * A5 — Observability / Multi-agent contracts (L07).
  *
  * These are NEW contracts (A5 owns this file; the barrel re-exports it). They
  * sit alongside A2's `review-api.ts`:
- *   - MultiAgentRun        the response of POST /pulls/:id/multi-agent-run
+ *   - MultiAgentRun        GET /multi-agent-runs/:id (the id comes from POST /pulls/:id/review)
  *   - AgentColumn          one agent's column in the multi-agent view
- *   - Conflict / ConflictTake  where agents disagree on the same file:line
- *   - AgentStats           per-agent quality aggregates (GET /agents/:id/stats)
+ *   - FindingGroup / GroupTake  where agents flag or ignore the same file and lines
+ *   - AgentEstimates / MultiAgentRunList  GET /multi-agent/estimates, GET /repos/:id/multi-agent-runs
+ *   - AgentStats          per-agent quality aggregates (GET /agents/:id/stats)
  *   - CuratorResult        the cross-session memory curator outcome
  *
  * The single-document run trace itself stays in `contracts/trace.ts` (RunTrace).
@@ -20937,61 +20986,78 @@ const EvalTrendPoint = zod.z.object({
 // ---------------------------------------------------------------------------
 // Multi-Agent Review
 // ---------------------------------------------------------------------------
-/** A finding as surfaced in a multi-agent column (subset of FindingRecord). */
-const AgentColumnFinding = zod.z.object({
-    id: zod.z.string(),
-    severity: Severity,
-    category: zod.z.string(),
-    title: zod.z.string(),
-    file: zod.z.string(),
-    start_line: zod.z.number().int(),
-    kind: zod.z.string().nullish(),
-});
+/** A finding in a multi-agent column: the original finding record, unchanged. */
+const ColumnFinding = FindingRecord;
 /** One agent's result column in the multi-agent review. */
 const AgentColumn = zod.z.object({
     run_id: zod.z.string(),
-    agent_id: zod.z.string(),
-    agent_name: zod.z.string(),
+    agent_id: zod.z.string().nullable(),
+    agent_name: zod.z.string().nullable(),
     provider: zod.z.string().nullable(),
     model: zod.z.string().nullable(),
-    status: zod.z.enum(['done', 'failed', 'running']),
-    verdict: zod.z.string().nullable(),
-    score: zod.z.number().int().nullable(),
+    status: zod.z.enum(['running', 'done', 'failed', 'cancelled']),
+    error: zod.z.string().nullable(),
+    verdict: Verdict.nullable(),
+    score: zod.z.number().int().min(0).max(100).nullable(),
     summary: zod.z.string().nullable(),
     duration_ms: zod.z.number().int().nullable(),
     cost_usd: zod.z.number().nullable(),
-    findings: zod.z.array(AgentColumnFinding),
+    findings: zod.z.array(ColumnFinding),
 });
-/** One agent's stance on a contended file:line. */
-const ConflictTake = zod.z.object({
-    agent_id: zod.z.string(),
-    persona: zod.z.string(),
-    /** Severity if the agent flagged it, or 'ignored' when it did not. */
+/** One finished agent's stance on a group of findings. */
+const GroupTake = zod.z.object({
+    run_id: zod.z.string(),
+    agent_id: zod.z.string().nullable(),
+    /** Highest severity of the agent's findings in the group, or 'ignored' when it has none. */
     verdict: zod.z.union([Severity, zod.z.literal('ignored')]),
-    note: zod.z.string(),
+    finding_ids: zod.z.array(zod.z.string()),
 });
 /**
- * A conflict = a file:line that at least one agent flagged and at least one
- * other agent (that also reviewed) did NOT, OR where agents assigned divergent
- * severities. Computed from persisted findings; not stored.
+ * A group = findings of one file whose line ranges overlap (directly or by a
+ * chain). Computed from persisted findings; not stored.
  */
-const Conflict = zod.z.object({
+const FindingGroup = zod.z.object({
     file: zod.z.string(),
-    line: zod.z.number().int(),
+    start_line: zod.z.number().int(),
+    end_line: zod.z.number().int(),
     title: zod.z.string(),
-    takes: zod.z.array(ConflictTake),
+    conflict: zod.z.boolean(),
+    takes: zod.z.array(GroupTake),
 });
-/** Response of POST /pulls/:id/multi-agent-run and GET /pulls/:id/multi-agent. */
+/** Response of GET /multi-agent-runs/:id. */
 const MultiAgentRun = zod.z.object({
     id: zod.z.string(),
     pr_id: zod.z.string(),
-    pr_number: zod.z.number().int().nullish(),
+    pr_number: zod.z.number().int(),
+    pr_title: zod.z.string(),
     ran_at: zod.z.string(),
-    agent_count: zod.z.number().int(),
-    total_duration_ms: zod.z.number().int(),
+    agent_count: zod.z.number().int().min(1),
+    total_duration_ms: zod.z.number().int().nullable(),
     total_cost_usd: zod.z.number().nullable(),
     columns: zod.z.array(AgentColumn),
-    conflicts: zod.z.array(Conflict),
+    groups: zod.z.array(FindingGroup),
+});
+/** Response of GET /multi-agent/estimates: mean of the agent's `done` runs. */
+const AgentEstimates = zod.z.object({
+    estimates: zod.z.array(zod.z.object({
+        agent_id: zod.z.string(),
+        runs: zod.z.number().int().min(0),
+        avg_duration_ms: zod.z.number().int().nullable(),
+        avg_cost_usd: zod.z.number().nullable(),
+    })),
+});
+/** Response of GET /repos/:id/multi-agent-runs (newest first, at most 20). */
+const MultiAgentRunList = zod.z.object({
+    runs: zod.z
+        .array(zod.z.object({
+        id: zod.z.string(),
+        pr_id: zod.z.string(),
+        pr_number: zod.z.number().int(),
+        pr_title: zod.z.string(),
+        ran_at: zod.z.string(),
+        agent_count: zod.z.number().int().min(1),
+    }))
+        .max(20),
 });
 // ---------------------------------------------------------------------------
 // Per-agent Stats (GET /agents/:id/stats)
@@ -31505,6 +31571,7 @@ function parseUnifiedDiff(raw) {
     let current = null;
     let hunk = null;
     let newLineCursor = 0;
+    let gitSection = false;
     const flushHunk = () => {
         if (current && hunk)
             current.hunks.push(hunk);
@@ -31519,17 +31586,21 @@ function parseUnifiedDiff(raw) {
     for (const line of lines) {
         if (line.startsWith('diff --git')) {
             flushFile();
+            gitSection = true;
             current = { path: '', additions: 0, deletions: 0, hunks: [] };
             continue;
         }
-        if (line.startsWith('+++ ')) {
+        // In a `diff --git` section `---` / `+++` are file headers only before its first `@@`.
+        // After it they are content: an added `++ b/x`, a removed `-- a/x`.
+        const inHunk = gitSection && hunk !== null;
+        if (!inHunk && line.startsWith('+++ ')) {
             if (!current)
                 current = { path: '', additions: 0, deletions: 0, hunks: [] };
             const p = line.slice(4).replace(/^b\//, '').trim();
             current.path = p === '/dev/null' ? current.path : p;
             continue;
         }
-        if (line.startsWith('--- '))
+        if (!inHunk && line.startsWith('--- '))
             continue;
         const hh = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
         if (hh) {
@@ -31549,12 +31620,12 @@ function parseUnifiedDiff(raw) {
         }
         if (!current || !hunk)
             continue;
-        if (line.startsWith('+') && !line.startsWith('+++')) {
+        if (line.startsWith('+') && (inHunk || !line.startsWith('+++'))) {
             current.additions++;
             hunk.newLineNumbers.push(newLineCursor);
             newLineCursor++;
         }
-        else if (line.startsWith('-') && !line.startsWith('---')) {
+        else if (line.startsWith('-') && (inHunk || !line.startsWith('---'))) {
             current.deletions++;
             // deletion: no new-side line consumed
         }
@@ -31834,7 +31905,7 @@ async function runCi(deps) {
                 prDescription: `Title: ${ctx.title}\n\n${ctx.body}`,
                 task: `Review PR #${ctx.prNumber}`,
             });
-            const durationMs = now() - start;
+            const durationMs = Math.max(0, now() - start); // the clock may step back
             const reviewPayload = toReviewPayload(outcome.review, {
                 failOn: manifest.ci_fail_on,
                 diff,
@@ -31944,9 +32015,9 @@ async function main(env = process.env) {
     const resultPath = env.DEVDIGEST_RESULT_PATH ?? external_node_path_default().join(process.cwd(), 'devdigest-result.json');
     const postAs = resolvePostAs(env.DEVDIGEST_POST_AS);
     // No global LLM client — always injected (reviewer-core invariant). An empty
-    // key still constructs the provider; the first `completeStructured` call
-    // will fail (and be caught by `runCi`'s hard-fail path) rather than the
-    // runner crashing before it can report a clear error.
+    // key still constructs the provider, so the runner does not crash here:
+    // `runCi` checks the key itself, makes no model call and reports every agent
+    // as `failed`.
     const llm = new OpenRouterProvider(env.OPENROUTER_API_KEY ?? '');
     const result = await runCi({
         devdigestDir,
